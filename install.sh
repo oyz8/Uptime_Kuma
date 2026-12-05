@@ -216,10 +216,12 @@ setup_proxy() { # port
 
 # ---------- 进程控制 ----------
 stop_kuma() {
+  # Kuma 启动后进程标题变为 "node: uptime-kuma", 按标题杀; 兼顾刚启动未改标题的瞬间
+  pkill -f 'node: uptime-kuma' 2>/dev/null || true
   pkill -f 'node server/server.js' 2>/dev/null || true
   local i
   for i in $(seq 1 10); do
-    pgrep -f 'node server/server.js' >/dev/null 2>&1 || return 0
+    pgrep -f 'node: uptime-kuma' >/dev/null 2>&1 || pgrep -f 'node server/server.js' >/dev/null 2>&1 || return 0
     sleep 1
   done
   warn "旧 Kuma 进程仍未退出，继续 (保活拉起新进程时可能端口冲突)"
@@ -301,9 +303,10 @@ elif not existed or not cfg.get("password") or cfg.get("password") == "admin":
     alphabet = string.ascii_letters + string.digits
     gen_pwd = "".join(secrets.choice(alphabet) for _ in range(16))
     cfg["password"] = gen_pwd
-proc = {"name": "server/server.js",
+# name 必须能在 ps 输出中匹配: Kuma 启动后进程标题为 "node: uptime-kuma", 用 uptime-kuma
+proc = {"name": "uptime-kuma",
         "command": "cd %s && nohup node server/server.js > kuma.log 2>&1 &" % kuma_dir}
-procs = [p for p in cfg.get("processes", []) if isinstance(p, dict) and p.get("name") != proc["name"]]
+procs = [p for p in cfg.get("processes", []) if isinstance(p, dict) and p.get("name") not in ("server/server.js", "uptime-kuma")]
 procs.append(proc)
 cfg["processes"] = procs
 with open(cfg_path, "w") as f:
@@ -452,8 +455,8 @@ EOF
 
   # 兜底: 若仍有残留 Kuma 进程 (如删除前被保活拉起), 再杀一次
   stop_kuma
-  if pgrep -f 'node server/server.js' >/dev/null 2>&1; then
-    warn "仍有 Kuma 进程残留，请手动检查: pgrep -af 'node server/server.js'"
+  if pgrep -f 'node: uptime-kuma' >/dev/null 2>&1; then
+    warn "仍有 Kuma 进程残留，请手动检查: pgrep -af 'uptime-kuma'"
   fi
 
   say "卸载完成。DNS 与端口如未删净，请在面板确认 (DNS 记录 $KEEP_DOMAIN / 端口 ${port:-未知})。"
