@@ -367,6 +367,9 @@ is_installed() {
   [ -f "$KUMA_DIR/server/server.js" ] || [ -f "$KUMA_DIR/.version" ]
 }
 
+# FreeBSD 上 /dev/tty 即使无控制终端也是字符设备, 必须实际试开
+has_tty() { (exec 3<>/dev/tty) 2>/dev/null; }
+
 interactive_menu() {
   local cur ans=""
   cur="$(installed_version)"
@@ -390,7 +393,7 @@ EOF
 do_install() {
   check_env
   if is_installed && [ "${FORCE:-0}" != "1" ]; then
-    if [ -c /dev/tty ]; then
+    if has_tty; then
       interactive_menu
     else
       local cur
@@ -460,7 +463,7 @@ do_uninstall() {
   - 端口: ${port:-未知}
 EOF
   if [ "${CONFIRM:-0}" != "1" ]; then
-    if [ -c /dev/tty ]; then
+    if has_tty; then
       printf '确定卸载？输入 yes 继续: ' > /dev/tty
       local ans=""
       read -r ans < /dev/tty || ans=""
