@@ -1,62 +1,80 @@
-# Uptime Kuma 部署到 Serv00 & CT8 教程
-# ⭐ **觉得有用？给个 Star 支持一下！**
+# Uptime Kuma 一键部署（Serv00 / CT8）
+
+⭐ **觉得有用？给个 Star 支持一下！**
+
+把 [Uptime Kuma](https://github.com/louislam/uptime-kuma) 部署到 Serv00 / CT8 免费主机：一条命令完成下载、端口分配、域名反向代理和保活守护，全部自动。预构建包由 GitHub Actions 每日跟随上游最新稳定版构建，并已包含在 FreeBSD 上编译好的 sqlite3 原生模块，解压即用。
 
 ---
-## 一键部署 Uptime Kuma
-- 登录 SSH 输入以下命令：
-- 会删除默认网站并切换为 Proxy 模式，请注意备份数据
+
+## 快速开始
+
+SSH 登录后执行（会删除默认网站并切换为 Proxy 模式，请先备份数据）：
+
 ```shell
 bash <(fetch -o - https://raw.githubusercontent.com/oyz8/Uptime_Kuma/main/install.sh)
 ```
-- 全自动：下载最新 Release 预构建包并校验 sha256，自动分配端口、配置域名反向代理、部署保活面板；保活面板密码随机生成并在结尾打印，请保存。
-- 预构建包已包含在 FreeBSD 上编译好的 sqlite3 原生模块，解压即可用，不需要手动重建（脚本仍会在模块缺失时自动重建兜底）。
-- 已安装的情况下再跑安装命令不会重装：交互终端会弹出菜单（1 更新 / 2 卸载 / 3 重新安装 / 4 退出）；非交互环境自动跳过，`FORCE=1` 可强制重装。更新/重装都会保留已有 `data/`、端口和保活配置。
-- 装完后请打开你的域名做首次配置：选择 SQLite 数据库 → 创建管理员账户。脚本结尾的汇总也会提醒这一步。
 
-## 更新与卸载
+脚本自动完成：
 
-先把脚本下到本地再带子命令运行（`bash <(fetch ...)` 形式无法传子命令）：
+1. 下载最新 Release 预构建包并校验 sha256；
+2. 分配端口并配置域名反向代理；
+3. 部署保活面板守护进程（密码随机生成，在结尾汇总里打印，请保存）。
+
+装完后打开你的域名做首次配置：选择 SQLite 数据库 → 创建管理员账户 → 开始添加监控。未完成这一步前页面会停在配置引导，安装汇总里也会提醒。
+
+## 日常维护
+
+子命令需要先把脚本下到本地（`bash <(fetch ...)` 形式无法传子命令）：
 
 ```shell
 fetch -o install.sh https://raw.githubusercontent.com/oyz8/Uptime_Kuma/main/install.sh
-
-# 更新到最新版（保留 data / 端口 / 保活配置；已是最新会跳过）
-bash install.sh update
-
-# 强制重装当前版本
-FORCE=1 bash install.sh update
-
-# 卸载（删站点 / DNS / 端口 / 目录；会先让你确认）
-bash install.sh uninstall
-
-# 卸载但保留监控数据（备份到 ~/uptime-kuma-data-时间戳）
-KEEP_DATA=1 bash install.sh uninstall
 ```
 
-可选环境变量：`KUMA_VERSION=2.5.13` 指定版本、`KUMA_PORT=7070` 指定端口、`KEEPER_USER` / `KEEPER_PASS` 指定保活面板账号密码、`CONFIRM=1` 跳过卸载确认。
+| 操作 | 命令 | 说明 |
+|---|---|---|
+| 更新 | `bash install.sh update` | 升级到最新版，保留 `data/`、端口和保活配置；已是最新会跳过 |
+| 强制重装 | `FORCE=1 bash install.sh update` | 重装当前版本，同样保留数据 |
+| 卸载 | `bash install.sh uninstall` | 确认后删除站点 / DNS / 端口 / 目录 |
+| 卸载保数据 | `KEEP_DATA=1 bash install.sh uninstall` | 卸载前把监控数据备份到 `~/uptime-kuma-data-时间戳` |
 
-> 预构建包由 GitHub Actions 每日自动检查上游最新稳定版并构建发布（`v<版本号>`，含 FreeBSD sqlite3 原生模块），无需手动跟进版本。
+已安装的情况下再跑一键安装命令不会重装：交互终端会弹出菜单（1 更新 / 2 卸载 / 3 重新安装 / 4 退出），非交互环境自动跳过。
 
-## 完成安装
+可选环境变量：
 
-浏览器访问 `http://你的域名` 做首次配置：先在数据库配置页选择 SQLite（默认），然后创建管理员账户，即可开始添加监控。未完成这一步前，页面会一直停在配置引导。
+| 变量 | 作用 |
+|---|---|
+| `KUMA_VERSION=2.5.13` | 指定安装/更新的版本（默认最新） |
+| `KUMA_PORT=7070` | 指定端口（默认自动分配，更新时沿用已有端口） |
+| `KEEPER_USER` / `KEEPER_PASS` | 指定保活面板账号密码（默认 `admin` + 随机密码） |
+| `FORCE=1` | 强制重装 |
+| `KEEP_DATA=1` | 卸载时保留数据备份 |
+| `CONFIRM=1` | 卸载跳过确认 |
 
-保活由脚本自动部署的保活面板负责（地址和密码在安装结尾的汇总里），无需手动加 cron。
+## 保活说明
+
+保活由安装时自动部署的保活面板负责：进程不在就自动拉起，面板地址和密码见安装结尾的汇总。无需手动添加 cron。
 
 ## 常见问题
 
-### 页面卡在"正在配置数据库中" / sqlite3 模块报错
-- 新版预构建包已包含 FreeBSD 版 sqlite3 原生模块，正常不会出现。若用的是旧包或模块被删，跑一次 `bash install.sh update` 即可自动修复；或在项目目录手动执行：
-  ```bash
-  npm install --no-save @mapbox/node-pre-gyp && npm rebuild @louislam/sqlite3
-  ```
+### 页面卡在"正在配置数据库中"
+新版预构建包已包含 FreeBSD 版 sqlite3 原生模块，正常不会出现。若用的是旧包或模块被删，跑一次 `bash install.sh update` 即可自动修复；或在项目目录手动执行：
+
+```bash
+npm install --no-save @mapbox/node-pre-gyp && npm rebuild @louislam/sqlite3
+```
 
 ### 网页空白 / 502
-- 打开保活面板看进程状态，或直接重跑 `bash install.sh update` 让脚本自检修复。
-- 确认域名反向代理端口与安装汇总里打印的端口一致。
+打开保活面板看进程状态，或直接重跑 `bash install.sh update` 让脚本自检修复；同时确认域名反向代理端口与安装汇总里打印的端口一致。
 
 ### 端口冲突
-- 用 `KUMA_PORT=新端口 bash install.sh` 指定端口重装（保留数据）。
+用 `KUMA_PORT=新端口 bash install.sh` 指定端口重装（保留数据）。
+
+## 仓库说明
+
+- `.github/workflows/Build.yml`：每日自动检查上游最新稳定版并构建发布（标签 `v<版本号>`），构建时在 FreeBSD 虚拟机里编译 sqlite3 原生模块并校验后打包；也可手动 Run workflow 指定版本和端口。
+- `install.sh`：一键安装 / 更新 / 卸载脚本。
+- `app.js`：保活面板。
+- `patches/`：FreeBSD 兼容补丁（构建时自动应用）。
 
 ---
 
