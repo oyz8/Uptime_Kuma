@@ -110,7 +110,8 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg install -y node20 npm-node20 python3 gmake
+            pkg install -y python3 gmake
+            pkg install -y node22 npm-node22 || pkg install -y node24 npm-node24 || pkg install -y node npm
           run: |
             cd kuma
             npm rebuild @louislam/sqlite3
