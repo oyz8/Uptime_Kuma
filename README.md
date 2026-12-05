@@ -54,6 +54,8 @@ fetch -o install.sh https://raw.githubusercontent.com/oyz8/Uptime_Kuma/main/inst
 
 保活由安装时自动部署的保活面板负责：进程不在就自动拉起，面板地址和密码见安装结尾的汇总。无需手动添加 cron。
 
+保活面板本身也可能被主机回收，需要外部保活：用外部定时服务（如 Cronhub）每 1–5 分钟 GET 一次 `http://auto-keep.你的域名/oyz8`。这个请求会唤醒保活面板（被回收后按需重新拉起）并触发一次检查，Kuma 不在时自动启动。安装结尾的汇总里会打印这个地址。
+
 ## 常见问题
 
 ### 页面卡在"正在配置数据库中"
