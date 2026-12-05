@@ -229,7 +229,7 @@ stop_kuma() {
 
 check_kuma_up() { # port
   local port="$1" i code
-  for i in $(seq 1 30); do
+  for i in $(seq 1 45); do
     code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
     case "$code" in
       200|301|302) say "Uptime Kuma 已响应 (HTTP $code)"; return 0 ;;
