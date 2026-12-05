@@ -1,242 +1,470 @@
 #!/usr/bin/env bash
-set -e
+# ======================================================================
+# Uptime Kuma + 保活守护 一键部署 (Serv00 / CT8)
+#
+# 用法:
+#   install.sh            安装 (默认; 已安装时等价于安全重装, 保留 data)
+#   install.sh update     更新到最新预构建包 (保留 data / 端口 / 保活配置)
+#   install.sh uninstall  卸载 (删除站点、DNS、端口与目录; KEEP_DATA=1 保留数据)
+#
+# 环境变量 (可选):
+#   KUMA_VERSION=x.y.z    指定版本 (默认: 最新 Release)
+#   KUMA_PORT=xxxxx       指定 Kuma 端口 (默认: 沿用已有或自动分配)
+#   KEEPER_USER=xxx       保活面板用户名 (默认 admin)
+#   KEEPER_PASS=xxx       保活面板密码 (默认: 沿用已有, 无则随机生成)
+#   FORCE=1               update 时即使已是最新也强制重装
+#   CONFIRM=1             uninstall 时跳过交互确认
+#   KEEP_DATA=1           uninstall 时保留 data 目录 (移到 ~/uptime-kuma-data-<时间戳>)
+# ======================================================================
+set -euo pipefail
 
-# ================== 基础变量 ==================
-USERNAME=$(whoami)
-USERNAME_LOWER=$(echo "$USERNAME" | tr '[:upper:]' '[:lower:]')
+REPO="oyz8/Uptime_Kuma"
+APP_JS_URL="https://raw.githubusercontent.com/${REPO}/main/app.js"
 
-# 检测域名后缀
-if hostname | grep -q "ct8.pl"; then
-    DOMAIN_SUFFIX="ct8.pl"
-else
-    DOMAIN_SUFFIX="serv00.net"
-fi
+USERNAME="$(whoami)"
+USERNAME_LOWER="$(printf '%s' "$USERNAME" | tr '[:upper:]' '[:lower:]')"
+
+case "$(hostname)" in
+  *ct8*)    DOMAIN_SUFFIX="ct8.pl" ;;
+  *serv00*) DOMAIN_SUFFIX="serv00.net" ;;
+  *)        DOMAIN_SUFFIX="serv00.net" ;;
+esac
 
 MAIN_DOMAIN="${USERNAME_LOWER}.${DOMAIN_SUFFIX}"
 KUMA_DIR="${HOME}/domains/${MAIN_DOMAIN}/uptime-kuma"
-KUMA_REPO="https://github.com/oyz8/Uptime_Kuma/releases/download/v2.4.0-3/uptime-kuma.zip"
+PORT_FILE="${HOME}/.uptime-kuma.port"
 
-# 保活服务配置
 KEEP_SUBDOMAIN="auto-keep"
 KEEP_DOMAIN="${KEEP_SUBDOMAIN}.${USERNAME_LOWER}.${DOMAIN_SUFFIX}"
 KEEP_DIR="${HOME}/domains/${KEEP_DOMAIN}/public_nodejs"
-APP_JS_URL="https://raw.githubusercontent.com/oyz8/Uptime_Kuma/main/app.js"
 
-# 颜色
-GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
-info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error() { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+OLD_BACKUP=""
 
-# ================== 环境检查 ==================
-command -v devil >/dev/null 2>&1 || error "请在 Serv00/CT8 环境中运行。"
-command -v npm   >/dev/null 2>&1 || error "请先启用 Node.js（如：devil binexec on node22）。"
+say()  { printf '==> %s\n' "$*"; }
+warn() { printf '!!  %s\n' "$*" >&2; }
+die()  { warn "$*"; exit 1; }
 
-# ================== 自动分配端口 ==================
-auto_port() {
-    local existing=$(devil port list | awk '/tcp/{print $1; exit}')
-    if [[ -n "$existing" ]]; then
-        echo "$existing"
-        return
-    fi
-    for ((i=0; i<100; i++)); do
-        local port=$((RANDOM % 55535 + 10000))
-        if devil port add tcp "$port" >/dev/null 2>&1; then
-            echo "$port"
-            return
-        fi
-    done
-    error "无法自动分配端口"
+# ---------- 基础检查 ----------
+check_env() {
+  command -v devil >/dev/null 2>&1 || die "请在 Serv00/CT8 环境中运行。"
+  command -v node  >/dev/null 2>&1 || die "未找到 node，请先启用 Node.js（如 devil binexec on node22）。"
+  command -v npm   >/dev/null 2>&1 || die "未找到 npm。"
+  command -v curl  >/dev/null 2>&1 || die "未找到 curl。"
+  command -v python3 >/dev/null 2>&1 || die "未找到 python3。"
 }
 
-# ================== 反向代理（Uptime Kuma 用） ==================
-setup_kuma_proxy() {
-    local port=$1
-
-    # 删除默认的 index.html 占位文件，避免干扰反向代理
-    local default_index="${HOME}/domains/${MAIN_DOMAIN}/public_html/index.html"
-    if [ -f "$default_index" ]; then
-        info "删除默认 index.html ..."
-        rm -f "$default_index"
-    fi
-
-    if devil www list "$MAIN_DOMAIN" 2>/dev/null | grep -q "proxy.*:${port}"; then
-        info "Uptime Kuma 反向代理已存在，跳过。"
-        return
-    fi
-    devil www del "$MAIN_DOMAIN" >/dev/null 2>&1 || true
-    sleep 1
-    for i in {1..3}; do
-        info "添加反向代理 (尝试 $i): ${MAIN_DOMAIN} -> localhost:${port}"
-        if devil www add "$MAIN_DOMAIN" proxy localhost "$port" >/dev/null 2>&1; then
-            info "反向代理设置成功。"
-            return
-        fi
-        sleep 2
-    done
-    error "反向代理添加失败，请手动在面板设置 Proxy 端口 ${port}。"
+# ---------- 版本解析 ----------
+resolve_version() {
+  if [ -n "${KUMA_VERSION:-}" ]; then
+    printf '%s' "${KUMA_VERSION#v}"
+    return
+  fi
+  local tag=""
+  if command -v curl >/dev/null 2>&1; then
+    tag="$(curl -fsSL -m 15 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+      | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
+      | sed 's/.*"\([^"]*\)"$/\1/' || true)"
+  fi
+  printf '%s' "${tag#v}"
 }
 
-# ================== 第一部分：安装 Uptime Kuma ==================
-install_uptime_kuma() {
-    info "===== 1/2 安装 Uptime Kuma ====="
-
-    KUMA_PORT=$(auto_port)
-    info "Uptime Kuma 端口: ${KUMA_PORT}"
-
-    mkdir -p "$(dirname "$KUMA_DIR")"
-    cd "$(dirname "$KUMA_DIR")"
-    [[ -d uptime-kuma ]] && rm -rf uptime-kuma
-
-    info "下载预编译包..."
-    wget -q --show-progress "$KUMA_REPO" -O uptime-kuma.zip
-    unzip -q uptime-kuma.zip -d uptime-kuma && rm -f uptime-kuma.zip
-    cd uptime-kuma
-
-    info "修复文件权限..."
-    chmod -R +x node_modules
-
-    echo "UPTIME_KUMA_PORT=${KUMA_PORT}" > .env
-    echo "DATA_DIR=./data" >> .env
-
-    setup_kuma_proxy "$KUMA_PORT"
-
-    info "Uptime Kuma 安装完成。"
+installed_version() {
+  if [ -f "$KUMA_DIR/.version" ]; then
+    tr -d '[:space:]' < "$KUMA_DIR/.version"
+  fi
 }
 
-# ================== 第二部分：安装保活服务 ==================
-install_keeper() {
-    info "===== 2/2 安装保活服务 ====="
+# ---------- 下载与校验 ----------
+download_file() { # url dest
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 -o "$2" "$1"
+  else
+    wget -q -O "$2" "$1"
+  fi
+}
 
-    # ---- 交互输入保活面板账号密码 ----
-    echo ""
-    echo "配置保活控制面板登录信息 (直接回车使用默认值):"
-    read -p "用户名 (默认: admin): " KEEPER_USER
-    KEEPER_USER=${KEEPER_USER:-admin}
-    read -p "密码   (默认: admin): " KEEPER_PASS
-    KEEPER_PASS=${KEEPER_PASS:-admin}
-    echo ""
+sha256_of() { # file
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256 >/dev/null 2>&1; then
+    sha256 -q "$1"
+  else
+    printf ''
+  fi
+}
 
-    # 清理旧网站和目录
-    if devil www list | grep -qi "${KEEP_SUBDOMAIN}.*${USERNAME_LOWER}"; then
-        devil www del "$KEEP_DOMAIN" || true
+download_kuma() { # version dest_zip
+  local ver="$1" dest="$2" base
+  if [ -n "$ver" ]; then
+    base="https://github.com/${REPO}/releases/download/v${ver}"
+  else
+    base="https://github.com/${REPO}/releases/latest/download"
+  fi
+  say "下载预构建包: ${base}/uptime-kuma.zip"
+  download_file "${base}/uptime-kuma.zip" "$dest" || die "下载失败: ${base}/uptime-kuma.zip"
+  if download_file "${base}/uptime-kuma.zip.sha256" "${dest}.sha256" 2>/dev/null; then
+    local expected actual
+    expected="$(awk '{print $1}' "${dest}.sha256")"
+    actual="$(sha256_of "$dest")"
+    if [ -n "$actual" ] && [ -n "$expected" ]; then
+      [ "$actual" = "$expected" ] || die "校验和不匹配，下载文件可能损坏 (期望 $expected, 实际 $actual)"
+      say "校验和验证通过"
+    else
+      warn "本机无 sha256 工具，跳过校验"
     fi
-    rm -rf "${HOME}/domains/${KEEP_DOMAIN}" 2>/dev/null || true
+    rm -f "${dest}.sha256"
+  else
+    warn "该版本无 .sha256 校验文件，跳过校验"
+  fi
+}
 
-    # 添加 DNS 记录
-    SERVER_IP=$(devil vhost list | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-    if [ -z "$SERVER_IP" ]; then
-        SERVER_IP=$(hostname -i 2>/dev/null | awk '{print $1}')
+# ---------- 端口 ----------
+port_in_list() {
+  devil port list </dev/null 2>/dev/null | grep -qw "$1"
+}
+
+current_port() {
+  if [ -n "${KUMA_PORT:-}" ]; then printf '%s' "$KUMA_PORT"; return; fi
+  if [ -f "$KUMA_DIR/.env" ]; then
+    local p
+    p="$(grep -E '^UPTIME_KUMA_PORT=' "$KUMA_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]' || true)"
+    if [ -n "$p" ]; then printf '%s' "$p"; return; fi
+  fi
+  if [ -f "$PORT_FILE" ]; then tr -d '[:space:]' < "$PORT_FILE"; fi
+}
+
+alloc_port() {
+  local existing
+  existing="$(current_port)"
+  if [ -n "$existing" ]; then
+    if port_in_list "$existing"; then
+      printf '%s' "$existing"; return
     fi
-    devil dns add "${USERNAME_LOWER}.${DOMAIN_SUFFIX}" "${KEEP_SUBDOMAIN}" A "${SERVER_IP}" 2>/dev/null || true
+    if devil port add tcp "$existing" </dev/null >/dev/null 2>&1; then
+      printf '%s\n' "$existing" > "$PORT_FILE"; chmod 600 "$PORT_FILE" 2>/dev/null || true
+      printf '%s' "$existing"; return
+    fi
+    warn "原端口 $existing 放行失败，重新分配"
+  fi
+  local i port
+  for i in $(seq 1 100); do
+    port=$((RANDOM % 55535 + 10000))
+    if devil port add tcp "$port" </dev/null >/dev/null 2>&1; then
+      printf '%s\n' "$port" > "$PORT_FILE"; chmod 600 "$PORT_FILE" 2>/dev/null || true
+      printf '%s' "$port"; return
+    fi
+  done
+  die "无法自动分配端口，请手动执行 devil port add tcp <端口> 后用 KUMA_PORT=<端口> 重跑"
+}
 
-    # 创建 nodejs 类型网站
-    devil www add "$KEEP_DOMAIN" nodejs "$(command -v node22)" production
+# ---------- Kuma 程序文件 (保留 data) ----------
+extract_zip() { # zip destdir
+  rm -rf "$2"; mkdir -p "$2"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$1" -d "$2"
+  else
+    python3 -m zipfile -e "$1" "$2"
+  fi
+}
+
+install_kuma_files() { # zip port version
+  local zip="$1" port="$2" ver="$3"
+  local newdir="${KUMA_DIR}.new.$$" olddir="${KUMA_DIR}.old.$$"
+  extract_zip "$zip" "$newdir"
+  if [ -d "$KUMA_DIR/data" ]; then
+    say "保留已有 data 目录"
+    rm -rf "$newdir/data"
+    cp -a "$KUMA_DIR/data" "$newdir/data"
+  fi
+  printf 'UPTIME_KUMA_PORT=%s\nDATA_DIR=./data\n' "$port" > "$newdir/.env"
+  printf '%s\n' "${ver:-unknown}" > "$newdir/.version"
+  chmod -R +x "$newdir/node_modules" 2>/dev/null || true
+  if [ -d "$KUMA_DIR" ]; then mv "$KUMA_DIR" "$olddir"; fi
+  mv "$newdir" "$KUMA_DIR"
+  OLD_BACKUP="$olddir"
+}
+
+cleanup_old_backup() {
+  if [ -n "$OLD_BACKUP" ] && [ -d "$OLD_BACKUP" ]; then
+    rm -rf "$OLD_BACKUP"
+    OLD_BACKUP=""
+  fi
+}
+
+# ---------- 反向代理 ----------
+setup_proxy() { # port
+  local port="$1"
+  local default_index="${HOME}/domains/${MAIN_DOMAIN}/public_html/index.html"
+  [ -f "$default_index" ] && rm -f "$default_index"
+  if devil www list "$MAIN_DOMAIN" </dev/null 2>/dev/null | grep -q "proxy.*:${port}"; then
+    say "反向代理已存在 (${MAIN_DOMAIN} -> ${port})，跳过"
+    return
+  fi
+  devil www del "$MAIN_DOMAIN" </dev/null >/dev/null 2>&1 || true
+  local i
+  for i in 1 2 3 4 5; do
     sleep 2
-
-    # 确保目录存在
-    if [ ! -d "$KEEP_DIR" ]; then
-        ACTUAL_PATH=$(find "${HOME}/domains" -maxdepth 1 -iname "*${KEEP_SUBDOMAIN}*" -type d 2>/dev/null | head -1)
-        if [ -n "$ACTUAL_PATH" ]; then
-            KEEP_DIR="${ACTUAL_PATH}/public_nodejs"
-        else
-            error "无法找到保活服务目录。"
-        fi
+    if devil www add "$MAIN_DOMAIN" proxy localhost "$port" </dev/null >/dev/null 2>&1; then
+      say "反向代理设置成功: ${MAIN_DOMAIN} -> localhost:${port}"
+      return
     fi
-
-    mkdir -p "${KEEP_DIR}/tmp" "${KEEP_DIR}/logs"
-    cd "$KEEP_DIR"
-
-    # 下载 app.js
-    info "下载保活服务 app.js ..."
-    wget -q "$APP_JS_URL" -O app.js || curl -sL "$APP_JS_URL" -o app.js
-
-    # 替换域名配置
-    if sed --version 2>/dev/null | grep -q "GNU"; then
-        sed -i "s/domain: 'ct8.pl'/domain: '${DOMAIN_SUFFIX}'/g" app.js
-    else
-        sed -i '' "s/domain: 'ct8.pl'/domain: '${DOMAIN_SUFFIX}'/g" app.js
-    fi
-
-    # 安装依赖
-    info "安装 Node.js 依赖..."
-    if command -v npm22 >/dev/null 2>&1; then
-        npm22 install express basic-auth
-    else
-        npm install express basic-auth
-    fi
-
-    # 生成 config.json（使用交互输入的账号密码）
-    info "生成保活配置（含 Uptime Kuma 守护）..."
-    cat > config.json << EOF
-{
-  "username": "${KEEPER_USER}",
-  "password": "${KEEPER_PASS}",
-  "serverPort": 3000,
-  "domain": "${DOMAIN_SUFFIX}",
-  "checkInterval": 10,
-  "processes": [
-    {
-      "name": "server/server.js",
-      "command": "cd ${KUMA_DIR} && nohup node server/server.js > kuma.log 2>&1 &"
-    }
-  ]
+  done
+  die "反向代理添加失败，请手动在面板设置 Proxy 端口 ${port}"
 }
+
+# ---------- 进程控制 ----------
+stop_kuma() {
+  pkill -f 'node server/server.js' 2>/dev/null || true
+  local i
+  for i in $(seq 1 10); do
+    pgrep -f 'node server/server.js' >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  warn "旧 Kuma 进程仍未退出，继续 (保活拉起新进程时可能端口冲突)"
+}
+
+check_kuma_up() { # port
+  local port="$1" i code
+  for i in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+    case "$code" in
+      200|301|302) say "Uptime Kuma 已响应 (HTTP $code)"; return 0 ;;
+    esac
+    sleep 2
+  done
+  [ -f "$KUMA_DIR/kuma.log" ] && tail -20 "$KUMA_DIR/kuma.log" >&2 || true
+  die "Uptime Kuma 启动后无响应 (端口 $port)，请检查 $KUMA_DIR/kuma.log"
+}
+
+# ---------- 保活面板 ----------
+install_keeper() { # kuma_port
+  say "配置保活服务 ..."
+
+  if ! devil www list </dev/null 2>/dev/null | grep -qi "${KEEP_SUBDOMAIN}.*${USERNAME_LOWER}"; then
+    local server_ip node_bin
+    server_ip="$(devil vhost list </dev/null 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    [ -n "$server_ip" ] || server_ip="$(hostname -i 2>/dev/null | awk '{print $1}')"
+    [ -n "$server_ip" ] && devil dns add "${USERNAME_LOWER}.${DOMAIN_SUFFIX}" "${KEEP_SUBDOMAIN}" A "${server_ip}" </dev/null >/dev/null 2>&1 || true
+    node_bin="$(command -v node22 || command -v node)"
+    devil www add "$KEEP_DOMAIN" nodejs "$node_bin" production </dev/null >/dev/null 2>&1 \
+      || die "创建保活站点失败，请手动在面板添加 $KEEP_DOMAIN (nodejs) 后重跑"
+    sleep 2
+  fi
+
+  if [ ! -d "$KEEP_DIR" ]; then
+    local actual
+    actual="$(find "${HOME}/domains" -maxdepth 1 -iname "*${KEEP_SUBDOMAIN}*" -type d 2>/dev/null | head -1)"
+    [ -n "$actual" ] && KEEP_DIR="${actual}/public_nodejs"
+  fi
+  mkdir -p "${KEEP_DIR}/tmp" "${KEEP_DIR}/logs"
+  cd "$KEEP_DIR"
+
+  say "更新保活 app.js ..."
+  [ -f app.js ] && cp -p app.js "app.js.bak.$(date +%Y%m%d%H%M%S)"
+  download_file "$APP_JS_URL" app.js || die "下载 app.js 失败"
+  chmod 755 app.js
+
+  say "安装保活依赖 (express@4 basic-auth@2) ..."
+  if command -v npm22 >/dev/null 2>&1; then
+    npm22 install --no-fund --no-audit --loglevel=error express@4 basic-auth@2 </dev/null >/dev/null 2>&1 \
+      || die "npm install 失败"
+  else
+    npm install --no-fund --no-audit --loglevel=error express@4 basic-auth@2 </dev/null >/dev/null 2>&1 \
+      || die "npm install 失败"
+  fi
+
+  say "生成保活配置 (保留已有账号密码) ..."
+  KUMA_DIR="$KUMA_DIR" KEEP_DIR="$KEEP_DIR" \
+  KEEPER_USER="${KEEPER_USER:-}" KEEPER_PASS="${KEEPER_PASS:-}" \
+  python3 - <<'PYEOF'
+import json, os, secrets, string
+keep_dir = os.environ["KEEP_DIR"]
+kuma_dir = os.environ["KUMA_DIR"]
+cfg_path = os.path.join(keep_dir, "config.json")
+cfg = {"username": "admin", "password": None, "serverPort": 3000,
+       "domain": "ct8.pl", "checkInterval": 10, "processes": []}
+existed = os.path.exists(cfg_path)
+if existed:
+    try:
+        with open(cfg_path) as f:
+            cfg.update(json.load(f))
+    except Exception as e:
+        print("config.json 解析失败，重置为默认:", e)
+if os.environ.get("KEEPER_USER"):
+    cfg["username"] = os.environ["KEEPER_USER"]
+gen_pwd = ""
+if os.environ.get("KEEPER_PASS"):
+    cfg["password"] = os.environ["KEEPER_PASS"]
+elif not existed or not cfg.get("password") or cfg.get("password") == "admin":
+    alphabet = string.ascii_letters + string.digits
+    gen_pwd = "".join(secrets.choice(alphabet) for _ in range(16))
+    cfg["password"] = gen_pwd
+proc = {"name": "server/server.js",
+        "command": "cd %s && nohup node server/server.js > kuma.log 2>&1 &" % kuma_dir}
+procs = [p for p in cfg.get("processes", []) if isinstance(p, dict) and p.get("name") != proc["name"]]
+procs.append(proc)
+cfg["processes"] = procs
+with open(cfg_path, "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+os.chmod(cfg_path, 0o600)
+print("config.json OK (processes=%d)" % len(procs))
+if gen_pwd:
+    p = os.path.join(keep_dir, ".gen_pwd")
+    with open(p, "w") as pf:
+        pf.write(gen_pwd + "\n")
+    os.chmod(p, 0o600)
+PYEOF
+
+  GENERATED_PWD=""
+  if [ -f "${KEEP_DIR}/.gen_pwd" ]; then
+    GENERATED_PWD="$(cat "${KEEP_DIR}/.gen_pwd")"
+    rm -f "${KEEP_DIR}/.gen_pwd"
+  fi
+
+  say "重启保活服务 ..."
+  devil www restart "$KEEP_DOMAIN" </dev/null >/dev/null 2>&1 || true
+  sleep 5
+  curl -s -o /dev/null -m 10 -H "Host: ${KEEP_DOMAIN}" http://127.0.0.1/oyz8 2>/dev/null || true
+}
+
+print_summary() { # port version
+  local port="$1" ver="$2"
+  cat <<EOF
+
+======================================================
+  完成
+======================================================
+  Uptime Kuma  https://${MAIN_DOMAIN}  (版本 ${ver:-未知}, 端口 ${port})
+  保活面板     http://${KEEP_DOMAIN}/control
 EOF
-
-    # 设置权限
-    chmod 755 app.js config.json
-    chmod -R 755 "$KEEP_DIR"
-
-    # 启动保活服务
-    info "启动保活服务..."
-    devil www restart "$KEEP_DOMAIN"
-    sleep 5
-
-    # 主动触发一次保活，确保 Uptime Kuma 被立刻拉起
-    info "触发一次即时保活..."
-    curl -s -o /dev/null http://${KEEP_DOMAIN}/oyz8 || true
+  if [ -n "${GENERATED_PWD:-}" ]; then
+    printf '  保活账号     %s / %s  (本次随机生成, 请保存)\n' "${KEEPER_USER:-admin}" "$GENERATED_PWD"
+  else
+    printf '  保活账号     沿用已有配置 (%s/config.json)\n' "$KEEP_DIR"
+  fi
+  cat <<EOF
+  更新         bash install.sh update
+  卸载         bash install.sh uninstall
+======================================================
+EOF
 }
 
-# ================== 输出信息 ==================
-print_info() {
-    echo ""
-    info "============================================"
-    info "           全 部 安 装 完 成"
-    info "============================================"
-    echo ""
-    echo "🔧 Uptime Kuma:"
-    echo "   - 访问地址: https://${MAIN_DOMAIN}"
-    echo "   - 工作目录: ${KUMA_DIR}"
-    echo "   - 启动命令已加入保活守护"
-    echo ""
-    echo "🛡️ 保活控制面板:"
-    echo "   - 访问地址: http://${KEEP_DOMAIN}/control"
-    echo "   - 登录账号: ${KEEPER_USER} / ${KEEPER_PASS}"
-    echo "   - 保活注册接口: http://${KEEP_DOMAIN}/oyz8"
-    echo ""
-    echo "📌 已自动使用保活服务：https://trans.ct8.pl"
-    echo "   你的站点会通过上述地址保持活跃"
-    echo ""
-    echo "⚠️  重要提示:"
-    echo "   1. DNS 生效可能需要几分钟"
-    echo "   2. Uptime Kuma 首次打开需注册管理员账户"
-    echo "   3. 若 Uptime Kuma 意外停止，保活服务会在 10 秒内自动重启"
+# ---------- 子命令 ----------
+do_install() {
+  check_env
+  say "激活二进制执行权限 ..."
+  devil binexec on </dev/null >/dev/null 2>&1 || true
+
+  local port ver zip
+  port="$(alloc_port)"
+  ver="$(resolve_version)"
+  say "Uptime Kuma 端口: ${port}  目标版本: ${ver:-latest}"
+  mkdir -p "$(dirname "$KUMA_DIR")"
+  zip="$(mktemp "${TMPDIR:-/tmp}/uptime-kuma.XXXXXX")"
+  download_kuma "$ver" "$zip"
+  stop_kuma
+  install_kuma_files "$zip" "$port" "$ver"
+  rm -f "$zip"
+  setup_proxy "$port"
+  install_keeper "$port"
+  check_kuma_up "$port"
+  cleanup_old_backup
+  print_summary "$port" "$ver"
 }
 
-# ================== 主流程 ==================
+do_update() {
+  check_env
+  [ -d "$KUMA_DIR" ] || die "未检测到已安装的 Uptime Kuma ($KUMA_DIR)，请先运行 install"
+  local port ver cur zip
+  port="$(alloc_port)"
+  ver="$(resolve_version)"
+  cur="$(installed_version)"
+  say "当前版本: ${cur:-未知}  目标版本: ${ver:-latest}  端口: ${port}"
+  if [ -n "$ver" ] && [ "$cur" = "$ver" ] && [ "${FORCE:-0}" != "1" ]; then
+    say "已是最新版本，无需更新 (FORCE=1 可强制重装)"
+    return 0
+  fi
+  zip="$(mktemp "${TMPDIR:-/tmp}/uptime-kuma.XXXXXX")"
+  download_kuma "$ver" "$zip"
+  stop_kuma
+  install_kuma_files "$zip" "$port" "$ver"
+  rm -f "$zip"
+  setup_proxy "$port"
+  install_keeper "$port"
+  check_kuma_up "$port"
+  cleanup_old_backup
+  print_summary "$port" "$ver"
+}
+
+do_uninstall() {
+  check_env
+  local port
+  port="$(current_port)"
+  cat <<EOF
+将卸载以下内容:
+  - Uptime Kuma 目录: $KUMA_DIR
+  - 保活站点: $KEEP_DOMAIN ($KEEP_DIR)
+  - 主域名反向代理站点: $MAIN_DOMAIN
+  - DNS 记录: $KEEP_DOMAIN
+  - 端口: ${port:-未知}
+EOF
+  if [ "${CONFIRM:-0}" != "1" ]; then
+    if [ -c /dev/tty ]; then
+      printf '确定卸载？输入 yes 继续: ' > /dev/tty
+      local ans=""
+      read -r ans < /dev/tty || ans=""
+      [ "$ans" = "yes" ] || die "已取消"
+    else
+      die "非交互环境请设置 CONFIRM=1 后重跑"
+    fi
+  fi
+
+  stop_kuma
+
+  if [ "${KEEP_DATA:-0}" = "1" ] && [ -d "$KUMA_DIR/data" ]; then
+    local backup="${HOME}/uptime-kuma-data-$(date +%Y%m%d%H%M%S)"
+    mv "$KUMA_DIR/data" "$backup"
+    say "data 已保留到: $backup"
+  fi
+
+  devil www del "$KEEP_DOMAIN" </dev/null >/dev/null 2>&1 || true
+  devil www del "$MAIN_DOMAIN" </dev/null >/dev/null 2>&1 || true
+
+  local server_ip
+  server_ip="$(devil vhost list </dev/null 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  if [ -n "$server_ip" ]; then
+    devil dns del "${USERNAME_LOWER}.${DOMAIN_SUFFIX}" "${KEEP_SUBDOMAIN}" A "${server_ip}" </dev/null >/dev/null 2>&1 || true
+  fi
+
+  if [ -n "$port" ]; then
+    devil port del tcp "$port" </dev/null >/dev/null 2>&1 || devil port del "$port" </dev/null >/dev/null 2>&1 || true
+  fi
+
+  rm -rf "$KUMA_DIR" "${KUMA_DIR}.bak" "${HOME}/domains/${KEEP_DOMAIN}"
+  rm -f "$PORT_FILE"
+
+  say "卸载完成。DNS 与端口如未删净，请在面板确认 (DNS 记录 $KEEP_DOMAIN / 端口 ${port:-未知})。"
+}
+
+usage() {
+  cat <<'EOF'
+用法:
+  install.sh            安装 (默认, 幂等, 保留 data)
+  install.sh update     更新到最新版 (保留 data/端口/保活配置)
+  install.sh uninstall  卸载 (KEEP_DATA=1 保留数据, CONFIRM=1 跳过确认)
+EOF
+}
+
 main() {
-    clear
-    info "============================================"
-    info " Uptime Kuma + 保活守护 全自动部署"
-    info "============================================"
-
-        info "激活二进制执行权限..."
-    devil binexec on
-
-    install_uptime_kuma
-    install_keeper
-    print_info
+  case "${1:-install}" in
+    install)   do_install ;;
+    update)    do_update ;;
+    uninstall) do_uninstall ;;
+    -h|--help|help) usage ;;
+    *) usage; die "未知子命令: $1" ;;
+  esac
 }
 
-main
+main "$@"
