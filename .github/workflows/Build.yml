@@ -103,6 +103,29 @@ jobs:
         working-directory: kuma
         run: node ../self/patches/apply-freebsd-patches.js
 
+      # @louislam/sqlite3 官方没有 FreeBSD 预编译包, 必须在 FreeBSD 里编译,
+      # 否则 zip 里只有 linux-x64 binding, FreeBSD 上数据库初始化会失败。
+      - name: 在 FreeBSD 中重建 sqlite3 原生模块
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y node20 npm-node20 python3 gmake
+          run: |
+            cd kuma
+            npm rebuild @louislam/sqlite3
+
+      - name: 校验 FreeBSD sqlite3 binding 已生成
+        working-directory: kuma
+        run: |
+          BINDING="node_modules/@louislam/sqlite3/lib/binding/napi-v6-freebsd-x64/node_sqlite3.node"
+          if [ ! -f "$BINDING" ]; then
+            echo "::error::FreeBSD sqlite3 binding 缺失: $BINDING"
+            ls -R node_modules/@louislam/sqlite3/lib/binding/ || true
+            exit 1
+          fi
+          ls -la "$BINDING"
+
       - name: 生成 .env
         working-directory: kuma
         run: |
@@ -127,6 +150,7 @@ jobs:
           name: "Uptime Kuma ${{ needs.resolve.outputs.version }} FreeBSD 版"
           body: |
             上游版本：louislam/uptime-kuma ${{ needs.resolve.outputs.version }}
+            已包含 FreeBSD 编译的 sqlite3 原生模块，开箱即用
             构建端口：${{ env.KUMA_PORT }}（解压后可在 .env 修改）
             校验和见 uptime-kuma.zip.sha256
           files: |
