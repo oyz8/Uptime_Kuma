@@ -277,7 +277,7 @@ install_keeper() { # kuma_port
       || die "npm install 失败"
   fi
 
-  say "生成保活配置 (保留已有账号密码) ..."
+  say "生成保活配置 ..."
   KUMA_DIR="$KUMA_DIR" KEEP_DIR="$KEEP_DIR" \
   KEEPER_USER="${KEEPER_USER:-}" KEEPER_PASS="${KEEPER_PASS:-}" \
   python3 - <<'PYEOF'
@@ -314,6 +314,7 @@ with open(cfg_path, "w") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
 os.chmod(cfg_path, 0o600)
 print("config.json OK (processes=%d)" % len(procs))
+print("保活密码: 本次随机生成" if gen_pwd else "保活密码: 沿用已有配置")
 if gen_pwd:
     p = os.path.join(keep_dir, ".gen_pwd")
     with open(p, "w") as pf:
