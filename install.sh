@@ -357,11 +357,52 @@ EOF
   卸载         bash install.sh uninstall
 ======================================================
 EOF
+  if [ ! -f "$KUMA_DIR/data/db-config.json" ] && [ ! -f "$KUMA_DIR/data/kuma.db" ]; then
+    printf '  首次使用     请打开 https://%s 在前端完成初始化配置 (选择数据库并创建管理员账号)\n' "$MAIN_DOMAIN"
+  fi
 }
 
 # ---------- 子命令 ----------
+is_installed() {
+  [ -f "$KUMA_DIR/server/server.js" ] || [ -f "$KUMA_DIR/.version" ]
+}
+
+interactive_menu() {
+  local cur ans=""
+  cur="$(installed_version)"
+  cat > /dev/tty <<EOF
+检测到已安装 Uptime Kuma (版本 ${cur:-未知})，请选择操作:
+  1) 更新到最新版 (保留 data/端口/保活配置)
+  2) 卸载
+  3) 重新安装 (保留 data/端口/保活配置)
+  4) 退出
+EOF
+  printf '输入序号 [1-4]: ' > /dev/tty
+  read -r ans < /dev/tty || ans=""
+  case "$ans" in
+    1) do_update ;;
+    2) do_uninstall ;;
+    3) install_core ;;
+    *) say "已退出，未做任何更改" ;;
+  esac
+}
+
 do_install() {
   check_env
+  if is_installed && [ "${FORCE:-0}" != "1" ]; then
+    if [ -c /dev/tty ]; then
+      interactive_menu
+    else
+      local cur
+      cur="$(installed_version)"
+      say "已检测到已安装 (版本 ${cur:-未知})，跳过安装。更新请运行: bash install.sh update (强制重装 FORCE=1)"
+    fi
+    return 0
+  fi
+  install_core
+}
+
+install_core() {
   say "激活二进制执行权限 ..."
   devil binexec on </dev/null >/dev/null 2>&1 || true
 
@@ -467,7 +508,7 @@ EOF
 usage() {
   cat <<'EOF'
 用法:
-  install.sh            安装 (默认, 幂等, 保留 data)
+  install.sh            安装 (已安装时交互选择更新/卸载/重装, 非交互跳过, FORCE=1 强制重装)
   install.sh update     更新到最新版 (保留 data/端口/保活配置)
   install.sh uninstall  卸载 (KEEP_DATA=1 保留数据, CONFIRM=1 跳过确认)
 EOF
