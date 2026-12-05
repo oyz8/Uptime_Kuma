@@ -303,10 +303,11 @@ elif not existed or not cfg.get("password") or cfg.get("password") == "admin":
     alphabet = string.ascii_letters + string.digits
     gen_pwd = "".join(secrets.choice(alphabet) for _ in range(16))
     cfg["password"] = gen_pwd
-# name 必须能在 ps 输出中匹配: Kuma 启动后进程标题为 "node: uptime-kuma", 用 uptime-kuma
-proc = {"name": "uptime-kuma",
+# name 必须能在 ps 输出中匹配: Kuma 启动后进程标题为 "node: uptime-kuma (node)",
+# 用完整标题前缀避免误匹配其他命令行中偶然出现的 uptime-kuma 字样
+proc = {"name": "node: uptime-kuma",
         "command": "cd %s && nohup node server/server.js > kuma.log 2>&1 &" % kuma_dir}
-procs = [p for p in cfg.get("processes", []) if isinstance(p, dict) and p.get("name") not in ("server/server.js", "uptime-kuma")]
+procs = [p for p in cfg.get("processes", []) if isinstance(p, dict) and p.get("name") not in ("server/server.js", "uptime-kuma", "node: uptime-kuma")]
 procs.append(proc)
 cfg["processes"] = procs
 with open(cfg_path, "w") as f:
