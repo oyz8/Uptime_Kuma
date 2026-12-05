@@ -327,6 +327,9 @@ PYEOF
   devil www restart "$KEEP_DOMAIN" </dev/null >/dev/null 2>&1 || true
   sleep 5
   curl -s -o /dev/null -m 10 -H "Host: ${KEEP_DOMAIN}" http://127.0.0.1/oyz8 2>/dev/null || true
+  # 兜底重启: 若旧进程在换文件前被保活拉起 (仍跑旧代码), 杀掉后由保活按新文件拉起
+  stop_kuma
+  curl -s -o /dev/null -m 10 -H "Host: ${KEEP_DOMAIN}" http://127.0.0.1/oyz8 2>/dev/null || true
 }
 
 print_summary() { # port version
@@ -421,6 +424,9 @@ EOF
     fi
   fi
 
+  # 先删保活站点，防止保活在杀进程后 10 秒内把 Kuma 重新拉起
+  devil www del "$KEEP_DOMAIN" </dev/null >/dev/null 2>&1 || true
+  sleep 2
   stop_kuma
 
   if [ "${KEEP_DATA:-0}" = "1" ] && [ -d "$KUMA_DIR/data" ]; then
@@ -429,7 +435,6 @@ EOF
     say "data 已保留到: $backup"
   fi
 
-  devil www del "$KEEP_DOMAIN" </dev/null >/dev/null 2>&1 || true
   devil www del "$MAIN_DOMAIN" </dev/null >/dev/null 2>&1 || true
 
   local server_ip
@@ -444,6 +449,12 @@ EOF
 
   rm -rf "$KUMA_DIR" "${KUMA_DIR}.bak" "${HOME}/domains/${KEEP_DOMAIN}"
   rm -f "$PORT_FILE"
+
+  # 兜底: 若仍有残留 Kuma 进程 (如删除前被保活拉起), 再杀一次
+  stop_kuma
+  if pgrep -f 'node server/server.js' >/dev/null 2>&1; then
+    warn "仍有 Kuma 进程残留，请手动检查: pgrep -af 'node server/server.js'"
+  fi
 
   say "卸载完成。DNS 与端口如未删净，请在面板确认 (DNS 记录 $KEEP_DOMAIN / 端口 ${port:-未知})。"
 }
