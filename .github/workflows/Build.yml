@@ -1,124 +1,135 @@
 name: 构建 FreeBSD 专用版 Uptime Kuma
 
 on:
+  schedule:
+    # 每天 03:17 UTC（11:17 CST）检查上游是否有新稳定版
+    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
-      port:
-        description: '请输入 Serv00 分配的端口号'
-        required: true
-        default: '7070'
       version:
-        description: 'Uptime Kuma 版本号（如 2.3.2）'
-        required: true
-        default: '2.3.2'
+        description: 'Uptime Kuma 版本（留空 = 上游最新稳定版）'
+        required: false
+        default: ''
+        type: string
+      port:
+        description: 'Serv00/CT8 分配的端口号'
+        required: false
+        default: '7070'
+        type: string
+      force:
+        description: '即使该版本已构建过也强制重建'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
-  actions: write
-  id-token: write
+
+concurrency:
+  group: build-uptime-kuma
+  cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: 解析上游版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: 解析目标版本并判断是否需要构建
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            # releases/latest 只返回最新非预发布版，天然跳过 3.0 beta 等预发布
+            VERSION="$(gh api repos/louislam/uptime-kuma/releases/latest --jq '.tag_name' | sed 's/^v//')"
+          fi
+          # 版本号白名单校验，避免把任意输入拼进 ref 或命令
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::版本号格式异常: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE:-false}" != "true" ] && gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "v$VERSION 已构建过，跳过。如需重建请手动运行并勾选 force。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "将构建 Uptime Kuma v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   build:
     name: 构建 Uptime Kuma
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
     runs-on: ubuntu-latest
-    
-    permissions:
-      contents: write
-      actions: write
-    
+    env:
+      KUMA_VERSION: ${{ needs.resolve.outputs.version }}
+      KUMA_PORT: ${{ inputs.port || '7070' }}
     steps:
-      - name: 拉取官方源码（版本：${{ github.event.inputs.version }}）
+      - name: 检出本仓库（补丁脚本）
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: 检出上游源码
         uses: actions/checkout@v4
         with:
           repository: louislam/uptime-kuma
-          ref: refs/tags/${{ github.event.inputs.version }}
+          ref: refs/tags/${{ needs.resolve.outputs.version }}
+          path: kuma
 
-      - name: 安装 Node.js 18
+      - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 20
+          cache: npm
+          cache-dependency-path: kuma/package-lock.json
 
-      - name: 安装项目依赖
-        run: npm install
-
-      - name: 构建前端资源
-        run: npm run build
-
-      - name: 修复 Playwright 的 FreeBSD 兼容性
+      - name: 安装依赖并构建前端
+        working-directory: kuma
         run: |
-          node -e "
-          const fs = require('fs');
-          const file = 'node_modules/playwright-core/lib/server/registry/index.js';
-          let content = fs.readFileSync(file, 'utf8');
-          let lines = content.split('\n');
-          lines[295] = lines[295].replace(
-            /else throw new Error\('Unsupported platform: ' \+ process\.platform\);/,
-            'else { cacheDirectory = _path.default.join(os.homedir(), \".cache\"); }'
-          );
-          fs.writeFileSync(file, lines.join('\n'));
-          "
+          npm ci
+          npm run build
 
-      - name: 禁用真实浏览器监控
+      - name: 应用 FreeBSD 兼容补丁
+        working-directory: kuma
+        run: node ../self/patches/apply-freebsd-patches.js
+
+      - name: 生成 .env
+        working-directory: kuma
         run: |
-          sed -i 's/.*RealBrowserMonitorType.*/\/\/ &/' server/uptime-kuma-server.js
+          printf 'UPTIME_KUMA_PORT=%s\nDATA_DIR=./data\n' "$KUMA_PORT" > .env
 
-      - name: 生成 .env 文件（端口：${{ github.event.inputs.port }}）
+      - name: 移除开发依赖
+        working-directory: kuma
+        run: npm prune --omit=dev
+
+      - name: 打包并计算校验和
+        working-directory: kuma
         run: |
-          echo "UPTIME_KUMA_PORT=${{ github.event.inputs.port }}" > .env
-          echo "DATA_DIR=./data" >> .env
+          zip -qr ../uptime-kuma.zip . -x '.git/*' -x 'node_modules/.cache/*' -x 'data/*'
+          cd ..
+          sha256sum uptime-kuma.zip > uptime-kuma.zip.sha256
+          cat uptime-kuma.zip.sha256
 
-      - name: 移除开发依赖（减小体积）
-        run: npm prune --production
-
-      - name: 打包为 zip
-        run: |
-          zip -r uptime-kuma.zip . \
-            -x ".git/*" \
-            -x ".github/*" \
-            -x "node_modules/.cache/*"
-
-      - name: 验证 Token 权限（调试用）
-        run: |
-          echo "仓库: ${{ github.repository }}"
-          echo "触发者: ${{ github.actor }}"
-          echo "Tag: v${{ github.event.inputs.version }}-${{ github.run_number }}"
-          # 测试 API 访问权限
-          curl -s -o /dev/null -w "GitHub API 状态码: %{http_code}\n" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github.v3+json" \
-            "https://api.github.com/repos/${{ github.repository }}"
-
-      - name: 发布 Release 并上传 zip
+      - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.event.inputs.version }}-${{ github.run_number }}
-          name: "Uptime Kuma ${{ github.event.inputs.version }}"
-          draft: false
-          prerelease: false
+          tag_name: v${{ needs.resolve.outputs.version }}
+          name: "Uptime Kuma ${{ needs.resolve.outputs.version }} FreeBSD 版"
           body: |
-            ## Uptime Kuma ${{ github.event.inputs.version }} FreeBSD 版
-            
-            ✅ 前端已构建  
-            ✅ 修复 FreeBSD Playwright 兼容性  
-            ✅ 已禁用真实浏览器监控  
-            📦 解压后直接运行，端口已设为 `${{ github.event.inputs.port }}`
-            
-            ### 使用方法
-            ```bash
-            unzip uptime-kuma.zip -d uptime-kuma
-            cd uptime-kuma
-            node server/server.js
-            ```
-          files: uptime-kuma.zip
+            上游版本：louislam/uptime-kuma ${{ needs.resolve.outputs.version }}
+            构建端口：${{ env.KUMA_PORT }}（解压后可在 .env 修改）
+            校验和见 uptime-kuma.zip.sha256
+          files: |
+            uptime-kuma.zip
+            uptime-kuma.zip.sha256
           fail_on_unmatched_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 清理旧的工作流运行记录
-        if: always()
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          repository: ${{ github.repository }}
-          retain_days: 0
-          keep_minimum_runs: 2
