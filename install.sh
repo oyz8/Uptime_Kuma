@@ -368,7 +368,7 @@ EOF
   fi
   cat <<EOF
   外部保活     http://${KEEP_DOMAIN}/oyz8
-               保活面板本身也可能被回收, 请用外部定时服务 (如 Cronhub)
+               保活面板本身也可能被回收, 请用外部定时服务 (如 cron-job.org)
                每 1-5 分钟 GET 一次上面地址: 唤醒保活面板并触发检查,
                Kuma 不在时自动拉起。
   更新         bash install.sh update
