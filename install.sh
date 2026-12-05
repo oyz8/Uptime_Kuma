@@ -214,6 +214,20 @@ setup_proxy() { # port
   die "反向代理添加失败，请手动在面板设置 Proxy 端口 ${port}"
 }
 
+# ---------- sqlite3 原生模块 ----------
+# 预构建包在 Linux 上打包, 只带 linux-x64 的 sqlite3 binding; FreeBSD 上缺失会让
+# 数据库初始化直接失败 (前端卡在"正在配置数据库中"), 缺失时在本地重建。
+ensure_sqlite_binding() {
+  local binding="$KUMA_DIR/node_modules/@louislam/sqlite3/lib/binding/napi-v6-freebsd-x64/node_sqlite3.node"
+  [ -f "$binding" ] && return 0
+  say "缺少 FreeBSD sqlite3 原生模块, 正在重建 (可能需要几分钟) ..."
+  if (cd "$KUMA_DIR" && npm install --no-save --no-fund --no-audit @mapbox/node-pre-gyp >/dev/null 2>&1 && npm rebuild @louislam/sqlite3 >/dev/null 2>&1); then
+    say "sqlite3 原生模块重建完成"
+  else
+    warn "sqlite3 重建失败, 请手动执行: cd $KUMA_DIR && npm install --no-save @mapbox/node-pre-gyp && npm rebuild @louislam/sqlite3"
+  fi
+}
+
 # ---------- 进程控制 ----------
 stop_kuma() {
   # Kuma 启动后进程标题变为 "node: uptime-kuma", 按标题杀; 兼顾刚启动未改标题的瞬间
@@ -419,6 +433,7 @@ install_core() {
   stop_kuma
   install_kuma_files "$zip" "$port" "$ver"
   rm -f "$zip"
+  ensure_sqlite_binding
   setup_proxy "$port"
   install_keeper "$port"
   check_kuma_up "$port"
@@ -443,6 +458,7 @@ do_update() {
   stop_kuma
   install_kuma_files "$zip" "$port" "$ver"
   rm -f "$zip"
+  ensure_sqlite_binding
   setup_proxy "$port"
   install_keeper "$port"
   check_kuma_up "$port"
